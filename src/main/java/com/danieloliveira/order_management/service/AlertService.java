@@ -23,6 +23,7 @@ public class AlertService {
 
     private final ConfiguracaoRepository configuracaoRepository;
     private final PedidoRepository pedidoRepository;
+    private final NotificationService notificationService;
 
     @Transactional
     public void verificarPrazos() {
@@ -45,8 +46,13 @@ public class AlertService {
         if (pedidosPendentes.isEmpty())
             return;
 
-        // mock notificação
-        log.info("Você têm {} pedidos pendentes para hoje", pedidosPendentes.size());
+        // envio da notificação
+        log.info("Tentando enviar a notificação para {} pedidos pendentes", pedidosPendentes.size());
+        notificationService.send(
+                "Pedidos pendentes",
+                String.format("Faltam %d minutos para o horário limite. Você ainda possui %d pedido(s) pendente(s).",
+                        configuracaoAtual.getMinutosAntecedenciaAlerta(), pedidosPendentes.size())
+        );
 
         configuracaoAtual.setUltimaDataAlertada(LocalDate.now());
     }
