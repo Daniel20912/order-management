@@ -6,6 +6,7 @@ import com.danieloliveira.order_management.model.StatusPedido;
 import com.danieloliveira.order_management.repository.ConfiguracaoRepository;
 import com.danieloliveira.order_management.repository.PedidoRepository;
 import com.danieloliveira.order_management.service.AlertService;
+import com.danieloliveira.order_management.service.NotificationService; // <-- Importe o NotificationService
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
@@ -22,16 +23,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.mockStatic;
-import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.*; // Inclua o verify se quiser validar o envio
 
 @ExtendWith(MockitoExtension.class)
 class AlertServiceTest {
 
     @Mock
     private ConfiguracaoRepository configuracaoRepository;
+
     @Mock
     private PedidoRepository pedidoRepository;
+
+    @Mock
+    private NotificationService notificationService;
+
     @InjectMocks
     private AlertService alertService;
 
@@ -59,6 +64,9 @@ class AlertServiceTest {
 
             assertNotNull(config.getUltimaDataAlertada(), "A data alertada não deveria ser nula");
             assertEquals(dataFixa, config.getUltimaDataAlertada());
+
+            // Opcional: garantir que o serviço de notificação realmente foi acionado
+            verify(notificationService, times(1)).send(anyString(), anyString());
         }
     }
 }
