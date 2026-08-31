@@ -323,3 +323,7 @@ Em erros de validação de campo (`400`), o corpo inclui adicionalmente um mapa 
   }
 }
 ```
+
+## 👤 Autor
+
+Desenvolvido por **Daniel Oliveira**.
