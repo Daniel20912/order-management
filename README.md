@@ -23,12 +23,12 @@ Este projeto substitui o caderno por um sistema simples, rápido de usar e que a
 - **Listagem de pedidos por data** e **por status** (útil para localizar pedidos pendentes esquecidos de dias anteriores).
 - **Resumo financeiro diário** (quantidade de pedidos e valor total esperado, desconsiderando cancelados).
 - **Configuração de horário limite de produção**, definida livremente pelo usuário e podendo mudar a qualquer momento.
-- **Alertas automáticos de prazo**: um job agendado verifica periodicamente se existem pedidos pendentes perto do horário limite configurado, e dispara uma notificação (atualmente simulada via log — ver seção de limitações).
+- **Alertas automáticos de prazo**: um job agendado verifica periodicamente se existem pedidos pendentes perto do horário limite configurado, e dispara uma notificação push real via Firebase Cloud Messaging para o dispositivo cadastrado.
 
 ## Arquitetura
 
 ```
-                Aplicativo Mobile (futuro)
+                 Aplicativo Android (Kotlin)
                        |
                        |
                   API REST
@@ -36,13 +36,11 @@ Este projeto substitui o caderno por um sistema simples, rápido de usar e que a
                        |
           -------------------------
           |                       |
-      PostgreSQL              Serviços externos
-     (Supabase)                    |
-                                   |
-                        Firebase Notifications (futuro)
+      PostgreSQL              Firebase Cloud
+     (Supabase)               Messaging
 ```
 
-O aplicativo mobile ainda não foi desenvolvido — o foco desta primeira fase foi construir um backend robusto e bem testado, que sirva de base sólida para o app futuramente.
+O aplicativo Android é um cliente fino: toda a lógica de negócio, cálculo e validação vive na API. O app apenas exibe dados, envia requisições e recebe notificações push. Não é distribuído via Play Store — a instalação é feita diretamente via `.apk` (sideload).
 
 ## Decisões técnicas relevantes
 
@@ -64,18 +62,37 @@ Algumas decisões de design que valem ser destacadas, porque refletem escolhas c
 - **MapStruct** (mapeamento entre entidades e DTOs)
 - **Lombok**
 - **springdoc-openapi** (Swagger/OpenAPI)
+- **Firebase Admin SDK** (envio de notificações push)
 - **JUnit + Mockito** (testes automatizados)
-- **Docker** (ambiente local e build de produção)
+- **Docker** (ambiente local e produção)
+- **GitHub Actions** (CI/CD)
+
+## CI/CD
+
+O projeto conta com um pipeline de integração e entrega contínua via GitHub Actions (`.github/workflows/ci.yml`), com dois estágios:
+
+1. **Integração contínua** (roda em todo push, em qualquer branch): compila o projeto e executa toda a suíte de testes automatizados (`mvn clean test`). Se algum teste falhar, o pipeline para aqui.
+2. **Deploy contínuo** (roda apenas em push na branch `main`, e apenas se a etapa anterior passar): builda a imagem Docker da aplicação, publica no GitHub Container Registry (GHCR), e via SSH instrui a instância de produção a baixar a imagem mais recente e reiniciar o container.
+
+Um ponto de design relevante: o **build da imagem acontece no GitHub Actions, não na instância de produção**. Como o servidor de produção é uma instância com recursos limitados, transferir a etapa de build (que exige mais CPU/memória para compilar o projeto Maven) para o runner do GitHub Actions evita sobrecarregar a máquina que efetivamente atende as requisições — a instância apenas baixa a imagem já pronta e a executa.
 
 ## Infraestrutura de hospedagem (gratuita)
 
-Todo o projeto foi hospedado utilizando exclusivamente planos gratuitos, o que exigiu algumas decisões específicas de infraestrutura:
+O projeto é hospedado utilizando exclusivamente recursos de planos gratuitos, o que exigiu algumas decisões específicas de infraestrutura:
 
-- **API**: hospedada no [Render](https://render.com), plano free, via imagem Docker (multi-stage build).
+- **API**: hospedada em uma instância *Always Free* da Oracle Cloud Infrastructure (VM.Standard.E2.1.Micro), rodando a aplicação em container Docker. Diferente de plataformas como o Render, essa instância não "dorme" por inatividade — o que é especialmente importante aqui, já que o sistema depende de um job agendado (`@Scheduled`) rodando continuamente para a verificação de prazos.
 - **Banco de dados**: [Supabase](https://supabase.com) (PostgreSQL gerenciado), plano free.
-- **Manter a API ativa**: o plano free do Render "dorme" após períodos de inatividade. Como o sistema depende de um job agendado rodando continuamente (verificação de prazos), foi configurado o [UptimeRobot](https://uptimerobot.com) para fazer ping periódico e manter o serviço acordado.
+- **Monitoramento**: o [UptimeRobot](https://uptimerobot.com) é mantido fazendo ping periódico na API, não para evitar que ela durma (a instância não dorme), mas como uma camada adicional de garantia e alerta caso o serviço fique indisponível por qualquer outro motivo.
+- **Recursos limitados da instância**: como a instância gratuita tem CPU e memória bastante restritos, a etapa de *build* da aplicação (compilação Maven, que exige mais recursos) acontece inteiramente no runner do GitHub Actions — a instância de produção apenas baixa a imagem Docker já compilada (publicada no GitHub Container Registry) e a executa, sem nunca precisar compilar nada localmente.
+- **Limite de heap da JVM**: o container roda com `-Xmx400m -Xms200m` (definido via `JAVA_TOOL_OPTIONS` no comando de deploy), evitando que a aplicação consuma toda a memória disponível na instância, que também precisa rodar o próprio sistema operacional e o Docker.
+- **Rotação de logs do container**: o `docker run` de deploy limita os logs do container (`--log-opt max-size=10m --log-opt max-file=3`), evitando que o disco da instância (também limitado) se esgote ao longo do tempo com logs acumulados.
 - **Conexão com o banco via Session Pooler**: a conexão direta do Supabase, no plano free, só está disponível via IPv6 — o que causa falhas de conexão em algumas plataformas de hospedagem. A solução foi conectar através do **Supavisor em modo session** (porta `5432`), que é IPv4 mesmo no plano gratuito e mantém uma conexão física dedicada por sessão — compatível com o pool de conexões do HikariCP e com o uso de `@Transactional`/dirty checking do Hibernate, diferente do modo *transaction* do mesmo pooler, que reaproveita conexões de forma mais agressiva e pode gerar comportamento inconsistente em transações com múltiplas operações.
-- **Fuso horário**: o container é forçado a rodar no fuso `America/Sao_Paulo` (via `ENV TZ` no Dockerfile), já que containers Docker normalmente rodam em UTC por padrão — sem essa configuração, a lógica de horário limite do Scheduler calcularia os alertas com 3 horas de diferença do horário real.
+- **Fuso horário**: a aplicação é forçada a rodar no fuso `America/Sao_Paulo` (via propriedade de sistema da JVM), já que containers Docker normalmente rodam em UTC por padrão — sem essa configuração, a lógica de horário limite do Scheduler calcularia os alertas com 3 horas de diferença do horário real.
+- **Documentação da API restrita ao ambiente local**: o Swagger UI é desabilitado em produção (`springdoc.api-docs.enabled=false` e `springdoc.swagger-ui.enabled=false`, aplicados apenas no perfil `prod`), já que a API não possui autenticação e expor a documentação interativa publicamente permitiria que qualquer pessoa testasse e alterasse dados reais diretamente pela interface do Swagger. A documentação de referência para quem não for rodar o projeto localmente está na seção [Documentação da API](#documentação-da-api) abaixo.
+
+### Deploy contínuo
+
+Uma limitação consciente do pipeline atual: o deploy substitui o container em execução (`docker stop` + `docker rm` + `docker run`) de forma direta, sem *health check* ou estratégia de rollback automático caso a nova imagem falhe ao subir. Isso gera uma breve janela de indisponibilidade a cada deploy. Dado o baixo tráfego do sistema (uso individual), esse trade-off foi aceito conscientemente em favor da simplicidade — uma evolução futura possível seria adicionar uma verificação de saúde pós-deploy com rollback automático para a imagem anterior em caso de falha.
 
 ## Como rodar localmente
 
@@ -83,36 +100,42 @@ Todo o projeto foi hospedado utilizando exclusivamente planos gratuitos, o que e
 - Java 21
 - Docker e Docker Compose
 - Maven (ou usar o wrapper do projeto, se disponível)
+- Um arquivo de credencial do Firebase Admin SDK (gerado no [Console do Firebase](https://console.firebase.google.com), em *Configurações do projeto → Contas de serviço → Gerar nova chave privada*), necessário para o envio de notificações push
 
 ### Passos
 
 1. Clone o repositório.
-2. Crie um arquivo `.env` na raiz do projeto com as variáveis de ambiente necessárias:
+2. Coloque o arquivo de credencial do Firebase Admin SDK em uma pasta `secrets/` na raiz do projeto (o `.gitignore` já garante que esse arquivo nunca seja commitado).
+3. Crie um arquivo `.env` na raiz do projeto com as variáveis de ambiente necessárias:
    ```
    DB_NAME=seu_banco
    DB_USER=seu_usuario
    DB_PASSWORD=sua_senha
    SPRING_PROFILES_ACTIVE=dev
+   FIREBASE_CREDENTIALS_PATH=./secrets/nome-do-arquivo.json
    ```
-3. Suba o banco de dados local:
+   `FIREBASE_CREDENTIALS_PATH` aponta para o arquivo do passo anterior e é usada apenas no perfil `dev`. Em produção, a mesma credencial é fornecida de forma diferente — como uma variável `FIREBASE_CREDENTIALS_BASE64`, contendo o conteúdo do arquivo codificado em Base64 — já que a instância de produção não recebe arquivos diretamente, apenas variáveis de ambiente.
+4. Suba o banco de dados local:
    ```
    docker-compose up -d
    ```
-4. Rode a aplicação:
+5. Rode a aplicação:
    ```
    mvn spring-boot:run
    ```
-5. A API estará disponível em `http://localhost:8080`, e a documentação interativa (Swagger UI) em `http://localhost:8080/swagger-ui.html`.
+6. A API estará disponível em `http://localhost:8080`, e a documentação interativa (Swagger UI) em `http://localhost:8080/swagger-ui.html`.
 
 O Flyway aplica as migrations automaticamente na inicialização — não é necessário nenhum passo manual de criação de schema.
 
+> Sem a credencial do Firebase configurada, a aplicação falha ao subir — o `FirebaseConfig` inicializa o SDK no boot. Se você só precisa testar funcionalidades que não envolvem notificação, ainda assim a credencial é obrigatória para a aplicação iniciar.
+
 ## Limitações conhecidas e próximos passos
 
-Este projeto está em constante evolução. Limitações conscientes da v1 atual:
+Este projeto está em constante evolução. Limitações conscientes da versão atual:
 
-- **Notificações ainda são simuladas** (log no servidor), não enviadas de fato ao celular do usuário. O envio real via Firebase Cloud Messaging depende da existência do aplicativo mobile, que ainda não foi desenvolvido — é necessário capturar e persistir o token de dispositivo do Firebase, algo que só existe após a instalação do app.
-- **Sem autenticação.** Como decisão consciente de escopo para a v1 (sistema utilizado por uma única pessoa, sem necessidade de múltiplos usuários ou permissões), a API não possui nenhuma camada de autenticação. Esta é uma melhoria planejada caso o sistema evolua para uso mais amplo.
-- **Aplicativo mobile ainda não desenvolvido.** O foco desta fase foi consolidar um backend robusto, testado e documentado.
+- **Sem autenticação.** Como decisão consciente de escopo (sistema utilizado por uma única pessoa, sem necessidade de múltiplos usuários ou permissões), a API não possui nenhuma camada de autenticação. Esta é uma melhoria planejada caso o sistema evolua para uso mais amplo.
+- **Deploy sem estratégia de rollback automático.** Ver seção de CI/CD acima.
+- **Aplicativo Android é um projeto separado.** O código do app não faz parte deste repositório — este projeto é especificamente a API, que é o foco principal do portfólio.
 
 Funcionalidades planejadas para versões futuras:
 
@@ -124,9 +147,9 @@ Funcionalidades planejadas para versões futuras:
 
 ## Documentação da API
 
-Com a aplicação rodando, a documentação completa e interativa de todos os endpoints está disponível via Swagger UI (`/swagger-ui.html`), incluindo exemplos de request e todas as respostas de erro possíveis.
+Com a aplicação rodando **localmente**, a documentação completa e interativa de todos os endpoints está disponível via Swagger UI (`/swagger-ui.html`), incluindo exemplos de request e todas as respostas de erro possíveis. Em produção, o Swagger é desabilitado por questões de segurança (ver seção de infraestrutura).
 
-Como a API não está publicamente exposta com dados de demonstração, segue abaixo um resumo de todos os endpoints disponíveis, para consulta sem precisar rodar o projeto.
+Como a documentação interativa não está publicamente acessível, segue abaixo um resumo de todos os endpoints disponíveis, para consulta sem precisar rodar o projeto.
 
 ### Pedidos
 
@@ -260,17 +283,29 @@ Atualiza a configuração global.
 
 **Response `200 OK`:** configuração atualizada, no mesmo formato do `GET /config`.
 
+### Notificações
+
+#### `POST /device-token`
+Registra (ou atualiza) o token de dispositivo FCM usado para o envio de notificações push. Como o sistema é utilizado por uma única pessoa, existe apenas um token armazenado — chamadas subsequentes sempre atualizam o mesmo registro. Chamado pelo aplicativo a cada abertura.
+
+**Request body:**
+```json
+{ "token": "string-longa-do-fcm" }
+```
+
+**Response `204 No Content`:** token salvo com sucesso, sem corpo de resposta.
+
 ### Tratamento de erros
 
 Todas as respostas de erro seguem um formato padronizado:
 
 ```json
 {
-  "path": "/order/99",
-  "method": "GET",
-  "status": 404,
-  "statusText": "Not Found",
-  "message": "Pedido com id 99 não encontrado"
+   "path": "/order/99",
+   "method": "GET",
+   "status": 404,
+   "statusText": "Not Found",
+   "message": "Pedido com id 99 não encontrado"
 }
 ```
 
